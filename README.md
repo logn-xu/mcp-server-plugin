@@ -16,7 +16,15 @@ The MCP (Model Context Protocol) Server Plugin for Jenkins implements the server
 
 ## MCP SDK Version
 
-This MCP Server is based on the MCP Java SDK version 0.17.2, which implements the MCP specification version 2025-06-18.
+This MCP Server is built on the MCP Java SDK 2.2.1. Each endpoint speaks these MCP versions:
+
+| Endpoint | MCP versions |
+|----------|--------------|
+| `/mcp-server/mcp` (Streamable HTTP) | 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 |
+| `/mcp-server/stateless` | 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 |
+| `/mcp-server/sse` (deprecated by the spec) | 2024-11-05 |
+
+Old and new clients share the same URL. A 2026-07-28 client sends its version in the `MCP-Protocol-Version` header on every request, and that is how the plugin tells them apart. Older clients start with `initialize` as before. Turning off `/mcp` or `/stateless` with the properties below turns off every version on that URL, 2026-07-28 included.
 
 ## Getting Started
 
@@ -31,14 +39,36 @@ The following system properties can be used to configure the MCP Server plugin:
 - hard limit on max number of log lines to return with `io.jenkins.plugins.mcp.server.extensions.BuildLogsExtension.limit.max=10000` (default 10000)
 - longest `searchBuildLog` pattern accepted with `io.jenkins.plugins.mcp.server.extensions.BuildLogsExtension.pattern.maxLength=1000` (default 1000 characters)
 - how many characters one `searchBuildLog` regex may read from a single log line before the search is abandoned, with `io.jenkins.plugins.mcp.server.extensions.BuildLogsExtension.pattern.maxReadsPerLine=10000000` (default 10,000,000)
+- how long one `searchBuildLog` call may scan before it stops and returns the matches found so far (flagged with `timedOut`), with `io.jenkins.plugins.mcp.server.extensions.BuildLogsExtension.search.timeoutSeconds=600` (default 600 seconds, 0 turns it off)
 - disable stateless endpoint with `io.jenkins.plugins.mcp.server.Endpoint.disableMcpStateless=true` (default false)
 - disable SSE endpoint with `io.jenkins.plugins.mcp.server.Endpoint.disableMcpSse=true` (default false)
 - disable streamable HTTP endpoint with `io.jenkins.plugins.mcp.server.Endpoint.disableMcpStreamable=true` (default false)
 - allow anonymous MCP clients to skip the CSRF crumb with `io.jenkins.plugins.mcp.server.Endpoint.allowUnauthenticatedMcp=true` (default false)
 - reclaim idle Streamable HTTP sessions with `io.jenkins.plugins.mcp.server.Endpoint.sessionSweepInterval=1800` (seconds, default 1800, 0 disables)
+- customize the MCP server name reported in `serverInfo` with `io.jenkins.plugins.mcp.server.Endpoint.serverName=My Jenkins` (default `Jenkins MCP Server Plugin`)
+- longest server `instructions` text sent to clients with `io.jenkins.plugins.mcp.server.McpServerConfiguration.maxInstructionsLength=10000` (default 10,000 characters; see [Server instructions](#server-instructions))
 
 > [!WARNING]
 > `io.jenkins.plugins.mcp.server.Endpoint.allowUnauthenticatedMcp=true` weakens CSRF protection. MCP POSTs that send an `Authorization` header are exempt from the crumb, because a page on another site cannot add that header. Anonymous and session-cookie clients are not exempt unless this property is set. With it on, those POSTs rely on the Origin check, which allows a missing `Origin` and does nothing when the Jenkins root URL is unset. Leave the property `false` on any controller that browsers or anonymous users can reach. `mvn hpi:run` sets it so a local development controller accepts an MCP client without a crumb.
+
+#### Server instructions
+
+Under **Manage Jenkins > System > MCP Server**, the **Instructions** field sets the `instructions` text
+that the server returns in its `initialize` result. MCP clients may add it to the model's context, so it
+suits site-wide guidance such as which jobs to use or when a build may be started. The same field is
+available in Configuration as Code:
+
+```yaml
+unclassified:
+  mcpServer:
+    instructions: |
+      This server controls the CI Jenkins.
+      Read job and build data before you start a build.
+```
+
+When the field is empty, the `initialize` result has no `instructions` key. Text longer than
+`maxInstructionsLength` is cut to that length and a warning is logged. The servers read the value when
+they handle their first request, so a change takes effect after Jenkins restarts.
 
 #### Search pattern cost
 
@@ -170,6 +200,8 @@ Response format:
 }
 ```
 
+`activeConnections` counts the open SSE connections plus the Streamable HTTP sessions the server is holding.
+
 **Recommended client usage:**
 - Poll the health endpoint periodically (e.g., every 10-30 seconds)
 - When the endpoint returns 503 or becomes unreachable, prepare for reconnection
@@ -200,6 +232,8 @@ This endpoint requires authentication (standard Jenkins permissions) and provide
 #### Graceful Shutdown
 
 When Jenkins shuts down, the health endpoint will return `503 Service Unavailable` with a brief grace period before full termination. This allows clients to detect the shutdown and prepare for reconnection.
+
+The wait is 5 seconds by default. Change it with `-Dio.jenkins.plugins.mcp.server.HealthEndpoint.shutdownGracePeriodSeconds=<seconds>`, or set it to `0` to skip it.
 
 #### Transport Recommendation
 
@@ -599,6 +633,8 @@ To add new MCP tools or functionalities:
 1. Create a class implementing `McpServerExtension`.
 2. Use `@Tool` to expose methods as MCP tools.
 3. Use `@ToolParam` to define and describe tool parameters.
+
+If you return handlers from `getSyncTools()`, `getSyncPrompts()` or `getSyncResources()`, their `McpSyncServerExchange` is null on `/mcp-server/stateless` and for 2026-07-28 clients on `/mcp-server/mcp`. Those requests have no session, so check for null before you use it.
 
 Example:
 

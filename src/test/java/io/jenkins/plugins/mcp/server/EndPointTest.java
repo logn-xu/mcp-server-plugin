@@ -102,7 +102,8 @@ public class EndPointTest {
                             "setViewIncludeRegex",
                             "getSystemLog",
                             "getLogRecorders",
-                            "cancelBuild");
+                            "cancelBuild",
+                            "scanMultibranchPipeline");
         }
     }
 

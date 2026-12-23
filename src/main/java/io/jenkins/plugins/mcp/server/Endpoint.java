@@ -31,17 +31,22 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import hudson.Extension;
 import hudson.ExtensionComponent;
 import hudson.PluginWrapper;
+import hudson.init.Terminator;
 import hudson.model.UnprotectedRootAction;
+import hudson.security.ACL;
+import hudson.security.ACLContext;
 import hudson.security.csrf.CrumbExclusion;
 import io.jenkins.plugins.mcp.server.annotation.Tool;
 import io.jenkins.plugins.mcp.server.authz.PermissionFilteringServerTransportProvider;
 import io.jenkins.plugins.mcp.server.authz.PermissionFilteringStatelessTransport;
 import io.jenkins.plugins.mcp.server.authz.ToolListFilteringHttpServletResponse;
+import io.jenkins.plugins.mcp.server.tool.LenientJsonSchemaValidator;
 import io.jenkins.plugins.mcp.server.tool.McpToolWrapper;
 import io.jenkins.plugins.mcp.server.tool.ToolPermissions;
 import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.json.jackson3.JacksonMcpJsonMapper;
 import io.modelcontextprotocol.json.schema.jackson3.DefaultJsonSchemaValidator;
+import io.modelcontextprotocol.modern.server.transport.HttpServletMcpTransport;
 import io.modelcontextprotocol.server.McpServer;
 import io.modelcontextprotocol.server.McpServerFeatures;
 import io.modelcontextprotocol.server.McpStatelessServerFeatures;
@@ -49,7 +54,13 @@ import io.modelcontextprotocol.server.McpTransportContextExtractor;
 import io.modelcontextprotocol.server.transport.HttpServletSseServerTransportProvider;
 import io.modelcontextprotocol.server.transport.HttpServletStatelessServerTransport;
 import io.modelcontextprotocol.server.transport.HttpServletStreamableServerTransportProvider;
+import io.modelcontextprotocol.server.transport.ServerHttpHeaderValidator;
+import io.modelcontextprotocol.spec.HttpHeaders;
+import io.modelcontextprotocol.spec.McpError;
 import io.modelcontextprotocol.spec.McpSchema;
+import io.modelcontextprotocol.spec.ProtocolVersions;
+import jakarta.servlet.AsyncEvent;
+import jakarta.servlet.AsyncListener;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServlet;
@@ -64,6 +75,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -72,16 +84,21 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import jenkins.model.Jenkins;
 import jenkins.util.SystemProperties;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.kohsuke.accmod.Restricted;
 import org.kohsuke.accmod.restrictions.NoExternalUse;
 import org.kohsuke.stapler.StaplerRequest2;
 import org.kohsuke.stapler.StaplerResponse2;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.Authentication;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
@@ -204,6 +221,13 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
     public static boolean DISABLE_MCP_STREAMABLE =
             SystemProperties.getBoolean(Endpoint.class.getName() + ".disableMcpStreamable", false);
 
+    // Versions that start with initialize
+    private static final Set<String> LEGACY_PROTOCOL_VERSIONS = Set.of(
+            ProtocolVersions.MCP_2024_11_05,
+            ProtocolVersions.MCP_2025_03_26,
+            ProtocolVersions.MCP_2025_06_18,
+            ProtocolVersions.MCP_2025_11_25);
+
     /**
      * Maximum time in seconds to wait for an SSE message to be processed before
      * releasing the Jetty handler thread. The MCP Java SDK's
@@ -219,7 +243,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
     /**
      * Maximum number of threads dedicated to processing SSE messages. This bounds the
      * impact of hung {@code Mono.block()} calls to this pool rather than the Jetty
-     * thread pool.
+     * thread pool. Values below 1 are treated as 1, so the pool always has a worker.
      */
     @SuppressFBWarnings(value = "MS_SHOULD_BE_FINAL", justification = "Accessible via System Groovy Scripts")
     public static int SSE_MESSAGE_MAX_THREADS =
@@ -239,6 +263,14 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
             SystemProperties.getBoolean(Endpoint.class.getName() + ".allowUnauthenticatedMcp", false);
 
     /**
+     * Optional custom MCP server name returned in {@code serverInfo}.
+     * Can be set via {@code io.jenkins.plugins.mcp.server.Endpoint.serverName} or updated before the first
+     * MCP request initializes the transports. When unset or blank, falls back to the plugin display name.
+     */
+    @SuppressFBWarnings(value = "MS_SHOULD_BE_FINAL", justification = "Accessible via System Groovy Scripts")
+    public static String SERVER_NAME = SystemProperties.getString(Endpoint.class.getName() + ".serverName");
+
+    /**
      * JSON object mapper for serialization/deserialization
      */
     private final JsonMapper objectMapper = new JsonMapper();
@@ -252,22 +284,35 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
 
     private final ExecutorService sseMessageExecutor = createSseMessageExecutor();
 
-    private static ExecutorService createSseMessageExecutor() {
+    /**
+     * Creates the pool that runs SSE message handlers. The cap is the pool size in both directions: with
+     * an unbounded queue a smaller core size would hand every extra task to the queue instead of growing,
+     * so the cap would never be reached, and a cap below the core size makes the constructor throw.
+     * Threads still die after 60s idle, so a large cap costs nothing until it is needed.
+     * Package-private for {@code SseMessageExecutorTest}.
+     */
+    static ExecutorService createSseMessageExecutor() {
+        // No worker at all would queue every message forever instead of failing it.
+        int poolSize = Math.max(1, SSE_MESSAGE_MAX_THREADS);
         AtomicInteger threadCount = new AtomicInteger(0);
         ThreadFactory factory = r -> {
             Thread t = new Thread(r, "mcp-sse-handler-" + threadCount.incrementAndGet());
             t.setDaemon(true);
             return t;
         };
-        ThreadPoolExecutor executor = new ThreadPoolExecutor(
-                4, SSE_MESSAGE_MAX_THREADS, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), factory);
+        ThreadPoolExecutor executor =
+                new ThreadPoolExecutor(poolSize, poolSize, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), factory);
         executor.allowCoreThreadTimeOut(true);
         return executor;
     }
 
     HttpServletSseServerTransportProvider httpServletSseServerTransportProvider;
+    SseSessions sseSessions;
     HttpServletStreamableServerTransportProvider httpServletStreamableServerTransportProvider;
     HttpServletStatelessServerTransport httpServletStatelessServerTransport;
+    // 2026-07-28 transports, one per endpoint that serves both eras
+    HttpServletMcpTransport modernStreamableTransport;
+    HttpServletMcpTransport modernStatelessTransport;
 
     /**
      * Set once {@link #init()} has finished publishing the transports. Volatile so later requests can
@@ -275,10 +320,27 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
      */
     private volatile boolean initialized = false;
 
+    /** Stops the SSE keep-alive threads when Jenkins shuts down. */
+    @Terminator
+    @Restricted(NoExternalUse.class)
+    public void stopSseKeepAlive() {
+        if (sseSessions != null) {
+            sseSessions.stopKeepAlive();
+        }
+    }
+
     public static String getRequestedResourcePath(HttpServletRequest httpServletRequest) {
         return httpServletRequest
                 .getRequestURI()
                 .substring(httpServletRequest.getContextPath().length());
+    }
+
+    static String resolveServerName(String defaultName) {
+        String configured = SERVER_NAME;
+        if (StringUtils.isBlank(configured)) {
+            configured = SystemProperties.getString(Endpoint.class.getName() + ".serverName");
+        }
+        return StringUtils.isNotBlank(configured) ? configured.trim() : defaultName;
     }
 
     /**
@@ -342,6 +404,7 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 pluginName = "Jenkins " + wrapper.getDisplayName();
                 pluginVersion = wrapper.getVersion();
             }
+            String serverName = resolveServerName(pluginName);
 
             McpSchema.ServerCapabilities serverCapabilities = McpSchema.ServerCapabilities.builder()
                     .tools(true)
@@ -367,16 +430,57 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 rootUrl = "";
             }
 
+            String instructions = McpServerConfiguration.get().instructionsForServer();
+
             // Initialize session-based transports if SSE or Streamable enabled
             if (!DISABLE_MCP_SSE || !DISABLE_MCP_STREAMABLE) {
                 initSessionBased(
-                        serverCapabilities, resolvedTools, prompts, resources, rootUrl, pluginName, pluginVersion);
+                        serverCapabilities,
+                        resolvedTools,
+                        secureSyncPrompts(prompts),
+                        secureSyncResources(resources),
+                        rootUrl,
+                        serverName,
+                        pluginVersion,
+                        instructions);
             }
+
+            // The stateless endpoint and the 2026-07-28 server share these specs.
+            var statelessTools = convertToStatelessTools(resolvedTools);
+            var statelessValidator = new LenientJsonSchemaValidator(
+                    new DefaultJsonSchemaValidator(objectMapper),
+                    statelessTools.stream()
+                            .map(McpStatelessServerFeatures.SyncToolSpecification::tool)
+                            .toList());
+            var statelessPrompts = convertToStatelessPrompts(prompts);
+            var statelessResources = convertToStatelessResources(resources);
 
             // Initialize stateless transport if enabled
             if (!DISABLE_MCP_STATELESS) {
-                initStateless(serverCapabilities, resolvedTools, prompts, resources, pluginName, pluginVersion);
+                initStateless(
+                        serverCapabilities,
+                        statelessTools,
+                        statelessValidator,
+                        statelessPrompts,
+                        statelessResources,
+                        serverName,
+                        pluginVersion,
+                        instructions);
             }
+
+            var mapper = new JacksonMcpJsonMapper(objectMapper);
+            var modernServer = ModernMcpServer.create(
+                    mapper,
+                    statelessValidator,
+                    statelessTools,
+                    statelessPrompts,
+                    statelessResources,
+                    toolPermissions,
+                    serverName,
+                    pluginVersion,
+                    instructions);
+            modernStreamableTransport = modernTransport(modernServer, mapper, STREAMABLE_ENDPOINT);
+            modernStatelessTransport = modernTransport(modernServer, mapper, STATELESS_ENDPOINT);
 
             // Publish only after every transport exists. An earlier write would let a concurrent
             // request observe initialized == true and call a transport that is still null.
@@ -560,13 +664,19 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
             List<McpServerFeatures.SyncResourceSpecification> resources,
             String rootUrl,
             String pluginName,
-            String pluginVersion) {
+            String pluginVersion,
+            String instructions) {
 
         List<McpServerFeatures.SyncToolSpecification> allTools = resolvedTools.stream()
                 .map(candidate -> candidate.method() != null
                         ? candidate.newWrapper(objectMapper).asSyncToolSpecification()
                         : secureSyncTool(candidate.spec()))
                 .toList();
+        var sessionValidator = new LenientJsonSchemaValidator(
+                new DefaultJsonSchemaValidator(objectMapper),
+                allTools.stream()
+                        .map(McpServerFeatures.SyncToolSpecification::tool)
+                        .toList());
 
         httpServletSseServerTransportProvider = HttpServletSseServerTransportProvider.builder()
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
@@ -574,14 +684,21 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 .sseEndpoint(SSE_ENDPOINT)
                 .messageEndpoint("/" + MCP_SERVER_MESSAGE)
                 .contextExtractor(createExtractor())
-                .keepAliveInterval(keepAliveInterval > 0 ? Duration.ofSeconds(keepAliveInterval) : null)
+                // SseSessions pings these sessions, see there
                 .build();
 
-        io.modelcontextprotocol.server.McpServer.sync(new PermissionFilteringServerTransportProvider(
-                        httpServletSseServerTransportProvider, toolPermissions))
+        sseSessions = new SseSessions(httpServletSseServerTransportProvider);
+        if (keepAliveInterval > 0) {
+            Duration interval = Duration.ofSeconds(keepAliveInterval);
+            sseSessions.startKeepAlive(interval, interval);
+        }
+
+        io.modelcontextprotocol.server.McpServer.sync(
+                        new PermissionFilteringServerTransportProvider(sseSessions, toolPermissions))
                 .serverInfo(pluginName, pluginVersion)
+                .instructions(instructions)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
-                .jsonSchemaValidator(new DefaultJsonSchemaValidator(objectMapper))
+                .jsonSchemaValidator(sessionValidator)
                 .capabilities(serverCapabilities)
                 .tools(allTools)
                 .prompts(prompts)
@@ -598,8 +715,9 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
 
         io.modelcontextprotocol.server.McpServer.sync(httpServletStreamableServerTransportProvider)
                 .serverInfo(pluginName, pluginVersion)
+                .instructions(instructions)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
-                .jsonSchemaValidator(new DefaultJsonSchemaValidator(objectMapper))
+                .jsonSchemaValidator(sessionValidator)
                 .capabilities(serverCapabilities)
                 .tools(allTools)
                 .prompts(prompts)
@@ -613,18 +731,27 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 SESSION_SWEEP_INTERVAL);
     }
 
+    private HttpServletMcpTransport modernTransport(
+            io.modelcontextprotocol.modern.server.McpServer server, JacksonMcpJsonMapper mapper, String endpoint) {
+        return HttpServletMcpTransport.builder(server)
+                .jsonMapper(mapper)
+                .endpoint(endpoint)
+                .contextExtractor(createExtractor())
+                // handleMessage already checks the Origin. The SDK default allows no origin at all.
+                .httpHeaderValidator(ServerHttpHeaderValidator.NOOP)
+                .keepAliveInterval(keepAliveInterval > 0 ? Duration.ofSeconds(keepAliveInterval) : null)
+                .build();
+    }
+
     private void initStateless(
             McpSchema.ServerCapabilities serverCapabilities,
-            List<ToolCandidate> resolvedTools,
-            List<McpServerFeatures.SyncPromptSpecification> prompts,
-            List<McpServerFeatures.SyncResourceSpecification> resources,
+            List<McpStatelessServerFeatures.SyncToolSpecification> statelessTools,
+            LenientJsonSchemaValidator statelessValidator,
+            Map<String, McpStatelessServerFeatures.SyncPromptSpecification> statelessPrompts,
+            Map<String, McpStatelessServerFeatures.SyncResourceSpecification> statelessResources,
             String pluginName,
-            String pluginVersion) {
-
-        // Convert resolved tool specs to stateless tool specs
-        var statelessTools = convertToStatelessTools(resolvedTools);
-        var statelessPrompts = convertToStatelessPrompts(prompts);
-        var statelessResources = convertToStatelessResources(resources);
+            String pluginVersion,
+            String instructions) {
 
         httpServletStatelessServerTransport = HttpServletStatelessServerTransport.builder()
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
@@ -634,8 +761,9 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
 
         McpServer.sync(new PermissionFilteringStatelessTransport(httpServletStatelessServerTransport, toolPermissions))
                 .serverInfo(pluginName, pluginVersion)
+                .instructions(instructions)
                 .jsonMapper(new JacksonMcpJsonMapper(objectMapper))
-                .jsonSchemaValidator(new DefaultJsonSchemaValidator(objectMapper))
+                .jsonSchemaValidator(statelessValidator)
                 .capabilities(serverCapabilities)
                 .tools(statelessTools)
                 .prompts(statelessPrompts)
@@ -667,7 +795,11 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                 .tool(spec.tool())
                 .callHandler((exchange, request) -> McpToolWrapper.callWithCapturedAuth(
                         exchange == null ? null : exchange.transportContext(),
-                        () -> spec.callHandler().apply(exchange, request)))
+                        () -> spec.callHandler()
+                                .apply(
+                                        exchange,
+                                        LenientJsonSchemaValidator.coerceArguments(
+                                                spec.tool().inputSchema(), request))))
                 .build();
     }
 
@@ -681,7 +813,13 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
         return McpStatelessServerFeatures.SyncToolSpecification.builder()
                 .tool(sessionTool.tool())
                 .callHandler((context, request) -> McpToolWrapper.callWithCapturedAuth(
-                        context, () -> sessionTool.callHandler().apply(null, request)))
+                        context,
+                        () -> sessionTool
+                                .callHandler()
+                                .apply(
+                                        null,
+                                        LenientJsonSchemaValidator.coerceArguments(
+                                                sessionTool.tool().inputSchema(), request))))
                 .build();
     }
 
@@ -693,7 +831,8 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                     prompt.prompt().name(),
                     new McpStatelessServerFeatures.SyncPromptSpecification(
                             prompt.prompt(),
-                            (context, request) -> prompt.promptHandler().apply(null, request)));
+                            (context, request) -> callAsCaller(
+                                    context, () -> prompt.promptHandler().apply(null, request))));
         }
         return result;
     }
@@ -706,9 +845,63 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
                     resource.resource().uri(),
                     new McpStatelessServerFeatures.SyncResourceSpecification(
                             resource.resource(),
-                            (context, request) -> resource.readHandler().apply(null, request)));
+                            (context, request) -> callAsCaller(
+                                    context, () -> resource.readHandler().apply(null, request))));
         }
         return result;
+    }
+
+    /**
+     * Session-based transports (SSE and legacy {@code /mcp}) hand prompt handlers an exchange whose
+     * transport context carries the caller, but SSE runs them on another thread. Restore the caller
+     * there too; see {@link #callAsCaller}.
+     */
+    static List<McpServerFeatures.SyncPromptSpecification> secureSyncPrompts(
+            List<McpServerFeatures.SyncPromptSpecification> prompts) {
+        return prompts.stream()
+                .map(prompt -> new McpServerFeatures.SyncPromptSpecification(
+                        prompt.prompt(),
+                        (exchange, request) -> callAsCaller(
+                                exchange == null ? null : exchange.transportContext(),
+                                () -> prompt.promptHandler().apply(exchange, request))))
+                .toList();
+    }
+
+    /** Resource counterpart of {@link #secureSyncPrompts}. */
+    static List<McpServerFeatures.SyncResourceSpecification> secureSyncResources(
+            List<McpServerFeatures.SyncResourceSpecification> resources) {
+        return resources.stream()
+                .map(resource -> new McpServerFeatures.SyncResourceSpecification(
+                        resource.resource(),
+                        (exchange, request) -> callAsCaller(
+                                exchange == null ? null : exchange.transportContext(),
+                                () -> resource.readHandler().apply(exchange, request))))
+                .toList();
+    }
+
+    /**
+     * Runs a prompt or resource handler as the caller captured on the transport context and requires
+     * {@link Jenkins#READ}, as tools do. Handlers can run off the request thread, so without this
+     * {@code Jenkins.getAuthentication2()} is anonymous inside them. Any further permission stays the
+     * handler's decision. An {@link AccessDeniedException}, from the check or from the handler, becomes
+     * an {@link McpError} carrying its message instead of a generic internal error.
+     */
+    static <T> T callAsCaller(McpTransportContext context, Supplier<T> action) {
+        Authentication caller = ToolPermissions.authenticationOf(context);
+        try (ACLContext ignored = caller == null ? null : ACL.as2(caller)) {
+            Jenkins.get().checkPermission(Jenkins.READ);
+            return action.get();
+        } catch (RuntimeException e) {
+            if (!(e instanceof AccessDeniedException)
+                    && !(ExceptionUtils.getRootCause(e) instanceof AccessDeniedException)) {
+                throw e;
+            }
+            String message = ExceptionUtils.getRootCauseMessage(e);
+            log.debug("Prompt or resource access denied: {}", message);
+            throw McpError.builder(McpSchema.ErrorCodes.INVALID_REQUEST)
+                    .message(message.isEmpty() ? "Access denied" : message)
+                    .build();
+        }
     }
 
     /**
@@ -746,6 +939,8 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
             }
             if (isBrowserRequest(req)) {
                 serveBrowserPage(resp);
+            } else if (isModernRequest(req)) {
+                handleMessage(req, resp, modernStatelessTransport);
             } else {
                 handleStatelessMessage(req, resp);
             }
@@ -782,23 +977,45 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
             }
             if (isBrowserRequest(req)) {
                 serveBrowserPage(resp);
+                return true;
+            }
+            McpConnectionMetrics.recordStreamableRequest();
+            if (isModernRequest(req)) {
+                handleMessage(req, resp, modernStreamableTransport);
             } else if (req.getMethod().equalsIgnoreCase("POST")) {
                 // POST responses carry tools/list as SSE frames. Filter them with the user established
                 // by the filters that ran before Stapler.
-                McpConnectionMetrics.recordStreamableRequest();
                 handleMessage(
                         req,
                         new ToolListFilteringHttpServletResponse(
                                 resp, Jenkins.getAuthentication2(), toolPermissions, objectMapper),
                         httpServletStreamableServerTransportProvider);
             } else {
-                McpConnectionMetrics.recordStreamableRequest();
                 handleMessage(req, resp, httpServletStreamableServerTransportProvider);
             }
             return true;
         }
 
         return false;
+    }
+
+    // shortcut: we pick the era here until java-sdk #1203 (planned for 2.3.0) can serve both eras on
+    // one endpoint; switch to the SDK's routing then.
+    /**
+     * A 2026-07-28 client sends every request as a POST with an MCP-Protocol-Version header. Older
+     * clients either leave the header out (initialize), send it empty, or send a legacy version. Any
+     * other version goes to the modern transport, which only knows 2026-07-28 and says so.
+     */
+    static boolean isModernRequest(HttpServletRequest request) {
+        if (!request.getMethod().equalsIgnoreCase("POST")) {
+            return false;
+        }
+        String version = request.getHeader(HttpHeaders.PROTOCOL_VERSION);
+        if (version == null || version.isBlank()) {
+            return false;
+        }
+        // A proxy may join a repeated header into "a, b". The first value is what the client sent.
+        return !LEGACY_PROTOCOL_VERSIONS.contains(version.split(",", 2)[0].trim());
     }
 
     private static boolean isSseMessageRequest(String requestedResource) {
@@ -985,15 +1202,78 @@ public class Endpoint extends CrumbExclusion implements UnprotectedRootAction {
         String clientInfo = getClientInfo(request);
         log.info("SSE connection started from {}", clientInfo);
         McpConnectionMetrics.recordSseConnectionStart();
+        boolean endsLater = false;
+        SseSessions.Session session = null;
         try {
             httpServletSseServerTransportProvider.service(request, response);
+            session = sseSessions.takeCreatedSession();
+            // The transport keeps the stream open asynchronously and returns at once, so the
+            // connection only ends when the async request does.
+            endsLater = endWhenAsyncRequestEnds(request, clientInfo, sseSessions, session);
         } catch (IOException e) {
             log.warn("SSE connection error from {}: {}", clientInfo, e.getMessage());
             McpConnectionMetrics.recordConnectionError();
             throw e;
         } finally {
-            McpConnectionMetrics.recordSseConnectionEnd();
-            log.info("SSE connection ended from {}", clientInfo);
+            if (session == null) {
+                // The transport adds the session before it writes the endpoint event, which can throw
+                session = sseSessions.takeCreatedSession();
+            }
+            if (!endsLater) {
+                sseSessions.close(session);
+                McpConnectionMetrics.recordSseConnectionEnd();
+                log.info("SSE connection ended from {}", clientInfo);
+            }
+        }
+    }
+
+    /**
+     * Ends an SSE connection when its async request completes, times out or fails: records the end and
+     * closes the session, which removes it from the transport.
+     *
+     * @return false if the request is not async (any more), so the caller has to end the connection itself
+     */
+    private static boolean endWhenAsyncRequestEnds(
+            HttpServletRequest request, String clientInfo, SseSessions sseSessions, SseSessions.Session session) {
+        if (!request.isAsyncStarted()) {
+            return false;
+        }
+        AtomicBoolean ended = new AtomicBoolean();
+        AsyncListener listener = new AsyncListener() {
+            @Override
+            public void onComplete(AsyncEvent event) {
+                end();
+            }
+
+            @Override
+            public void onTimeout(AsyncEvent event) {
+                end();
+            }
+
+            @Override
+            public void onError(AsyncEvent event) {
+                end();
+            }
+
+            @Override
+            public void onStartAsync(AsyncEvent event) {
+                // not restarted by the transport
+            }
+
+            private void end() {
+                if (ended.compareAndSet(false, true)) {
+                    sseSessions.close(session);
+                    McpConnectionMetrics.recordSseConnectionEnd();
+                    log.info("SSE connection ended from {}", clientInfo);
+                }
+            }
+        };
+        try {
+            request.getAsyncContext().addListener(listener);
+            return true;
+        } catch (IllegalStateException e) {
+            // The async request already ended
+            return false;
         }
     }
 

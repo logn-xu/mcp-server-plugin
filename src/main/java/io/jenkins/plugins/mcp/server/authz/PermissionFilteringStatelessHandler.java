@@ -26,7 +26,6 @@
 
 package io.jenkins.plugins.mcp.server.authz;
 
-import io.jenkins.plugins.mcp.server.Endpoint;
 import io.jenkins.plugins.mcp.server.tool.ToolListFilter;
 import io.jenkins.plugins.mcp.server.tool.ToolPermissions;
 import io.modelcontextprotocol.common.McpTransportContext;
@@ -60,7 +59,7 @@ public class PermissionFilteringStatelessHandler implements McpStatelessServerHa
         if (!TOOLS_LIST.equals(request.method())) {
             return response;
         }
-        Authentication auth = authenticationOf(transportContext);
+        Authentication auth = ToolPermissions.authenticationOf(transportContext);
         return response.map(r -> ToolListFilter.filter(r, auth, toolPermissions));
     }
 
@@ -68,10 +67,5 @@ public class PermissionFilteringStatelessHandler implements McpStatelessServerHa
     public Mono<Void> handleNotification(
             McpTransportContext transportContext, McpSchema.JSONRPCNotification notification) {
         return delegate.handleNotification(transportContext, notification);
-    }
-
-    static Authentication authenticationOf(McpTransportContext context) {
-        Object auth = context == null ? null : context.get(Endpoint.AUTHENTICATION);
-        return auth instanceof Authentication a ? a : null;
     }
 }

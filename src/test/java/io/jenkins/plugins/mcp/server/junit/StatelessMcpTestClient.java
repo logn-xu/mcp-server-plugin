@@ -54,6 +54,9 @@ public class StatelessMcpTestClient implements Closeable {
     private final JacksonMcpJsonMapper jsonMapper;
     private final AtomicInteger requestId = new AtomicInteger(0);
     private McpSchema.ServerCapabilities serverCapabilities;
+    private McpSchema.Implementation serverInfo;
+    private McpSchema.InitializeResult initializeResult;
+    private Object rawInitializeResult;
     private final String authorizationHeader;
 
     public StatelessMcpTestClient(JenkinsRule jenkins) throws IOException {
@@ -78,6 +81,9 @@ public class StatelessMcpTestClient implements Closeable {
         McpSchema.InitializeResult initResult =
                 jsonMapper.convertValue(response.result(), McpSchema.InitializeResult.class);
         this.serverCapabilities = initResult.capabilities();
+        this.serverInfo = initResult.serverInfo();
+        this.initializeResult = initResult;
+        this.rawInitializeResult = response.result();
 
         // Send initialized notification
         sendNotification(McpSchema.METHOD_NOTIFICATION_INITIALIZED);
@@ -88,6 +94,28 @@ public class StatelessMcpTestClient implements Closeable {
      */
     public McpSchema.ServerCapabilities getServerCapabilities() {
         return serverCapabilities;
+    }
+
+    /**
+     * Gets server info after initialization.
+     */
+    public McpSchema.Implementation getServerInfo() {
+        return serverInfo;
+    }
+
+    /**
+     * Gets the {@code initialize} result returned by the server.
+     */
+    public McpSchema.InitializeResult getInitializeResult() {
+        return initializeResult;
+    }
+
+    /**
+     * Gets the {@code initialize} result as parsed from the JSON body, before mapping to
+     * {@link McpSchema.InitializeResult}, so tests can check which keys the server sent.
+     */
+    public Object getRawInitializeResult() {
+        return rawInitializeResult;
     }
 
     /**
@@ -111,6 +139,36 @@ public class StatelessMcpTestClient implements Closeable {
      */
     public McpSchema.CallToolResult callTool(String toolName, Map<String, Object> arguments) {
         return this.callTool(new McpSchema.CallToolRequest(toolName, arguments));
+    }
+
+    /**
+     * Reads a resource on the stateless MCP server.
+     *
+     * @throws IllegalStateException with the JSON-RPC error code and message if the server returns an error
+     */
+    public McpSchema.ReadResourceResult readResource(String uri) {
+        return resultOf(
+                sendRequest(McpSchema.METHOD_RESOURCES_READ, new McpSchema.ReadResourceRequest(uri)),
+                McpSchema.ReadResourceResult.class);
+    }
+
+    /**
+     * Gets a prompt on the stateless MCP server.
+     *
+     * @throws IllegalStateException with the JSON-RPC error code and message if the server returns an error
+     */
+    public McpSchema.GetPromptResult getPrompt(String name, Map<String, Object> arguments) {
+        return resultOf(
+                sendRequest(McpSchema.METHOD_PROMPT_GET, new McpSchema.GetPromptRequest(name, arguments)),
+                McpSchema.GetPromptResult.class);
+    }
+
+    private <T> T resultOf(McpSchema.JSONRPCResponse response, Class<T> type) {
+        if (response.error() != null) {
+            throw new IllegalStateException(
+                    response.error().code() + ": " + response.error().message());
+        }
+        return jsonMapper.convertValue(response.result(), type);
     }
 
     private McpSchema.JSONRPCResponse sendRequest(String method, Object params) {
