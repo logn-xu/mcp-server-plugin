@@ -51,10 +51,12 @@ you do, simplify the pattern or search for plain text with `useRegex=false`, whi
 
 #### Optional H5 configuration service
 
-The optional H5 integration adds only `getH5Config` and `createH5Config`. Both require
-an **authenticated user with Overall/Read** (including direct calls). Ordinary users can query,
-preview and create configurations; anonymous users cannot see or call either tool, even if they
-have Overall/Read. Access is not scoped to Jenkins jobs: any permitted user can access any valid
+The optional H5 integration adds `getH5Config`, `createH5Config` and `updateH5Config`. `getH5Config`
+and `createH5Config` require an **authenticated user with Overall/Read** (including direct calls),
+while `updateH5Config` requires an **authenticated administrator (`Overall/Administer`)**. Ordinary
+logged-in users can query, preview and create configurations, but only administrators can see or call
+`updateH5Config`; anonymous users cannot see or call any of the three tools, even if they have
+Overall/Read. Access is not scoped to Jenkins jobs: any permitted user can access any valid
 application key, whether or not a corresponding job exists.
 An administrator must configure the service URL on the Jenkins controller:
 
@@ -81,8 +83,15 @@ supported); request input and unstructured diagnostics from the canonical envelo
   **Omitting `dryRun` means true; only explicit false writes.** Existing applications fail rather
   than being overwritten. The result preserves `dry_run`, `changed`, `app`, `diff` and `warnings`.
   The audit operator comes from the authenticated Jenkins user.
+- `updateH5Config(projectName, patch, module?, expectedRevision?, dryRun?, changeNote?)`: validates
+  or partially updates an existing canonical configuration via `PATCH /api/v1/apps/{app_key}` (RFC
+  7396 JSON Merge Patch). **Administrator only (`Overall/Administer`)** — hidden from and rejected
+  for non-administrators and anonymous callers. Pass only fields to change; set a field or `envs`
+  entry to `null` to delete it. Pass `expectedRevision` from `getH5Config` for optimistic locking
+  (`409` on mismatch). **Omitting `dryRun` means true; only explicit false writes.** Returns
+  `dry_run`, `changed`, `app`, `diff` and `warnings`.
 
-Neither tool creates jobs or triggers builds. After approval and successful configuration creation,
+None of these tools create jobs or trigger builds. After approval and successful configuration creation,
 use the existing `copyJob` tool to copy your frontend template. Network errors can occur after a
 write has committed: query the configuration before retrying. Do not put secrets in configuration.
 See the [detailed execution and rollout guide](H5-CONFIG-INTEGRATION.md) for examples,

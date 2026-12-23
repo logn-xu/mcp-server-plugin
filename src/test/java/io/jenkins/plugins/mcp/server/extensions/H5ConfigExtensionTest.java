@@ -69,6 +69,7 @@ class H5ConfigExtensionTest {
     private final List<JsonNode> payloads = new CopyOnWriteArrayList<>();
     private final List<String> operators = new CopyOnWriteArrayList<>();
     private final List<String> paths = new CopyOnWriteArrayList<>();
+    private final List<String> methods = new CopyOnWriteArrayList<>();
     private HttpServer server;
     private String previousUrl;
 
@@ -78,12 +79,34 @@ class H5ConfigExtensionTest {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
             try (exchange) {
+                methods.add(exchange.getRequestMethod());
                 paths.add(exchange.getRequestURI().getPath());
                 String body;
                 int status;
                 if ("GET".equals(exchange.getRequestMethod())) {
                     String key = exchange.getRequestURI().getPath().substring("/api/v1/apps/".length());
                     body = MAPPER.writeValueAsString(Map.of("app_key", key, "revision", 1, "envs", Map.of()));
+                    status = 200;
+                } else if ("PATCH".equals(exchange.getRequestMethod())) {
+                    String key = java.net.URLDecoder.decode(
+                            exchange.getRequestURI().getPath().substring("/api/v1/apps/".length()),
+                            StandardCharsets.UTF_8);
+                    JsonNode input = MAPPER.readTree(exchange.getRequestBody());
+                    payloads.add(input);
+                    operators.add(exchange.getRequestHeaders().getFirst("x-operator"));
+                    boolean dryRun =
+                            "dry_run=true".equals(exchange.getRequestURI().getQuery());
+                    body = MAPPER.writeValueAsString(Map.of(
+                            "dry_run",
+                            dryRun,
+                            "changed",
+                            true,
+                            "app",
+                            Map.of("app_key", key, "revision", 2),
+                            "diff",
+                            List.of(Map.of("path", "build_path", "before", "sub", "after", ".")),
+                            "warnings",
+                            List.of()));
                     status = 200;
                 } else {
                     JsonNode input = MAPPER.readTree(exchange.getRequestBody());
@@ -199,6 +222,85 @@ class H5ConfigExtensionTest {
                         .isTrue();
             }
             assertThat(payloads).hasSize(2);
+            // Ordinary reader must not see or call admin-only updateH5Config.
+            assertThat(TestUtils.findToolByName(tools, "updateH5Config")).isNull();
+            assertThat(client.callTool(new McpSchema.CallToolRequest(
+                                    "updateH5Config",
+                                    Map.of("projectName", "Frontend-Demo", "patch", Map.of("target_dir", "dist"))))
+                            .isError())
+                    .isTrue();
+            assertThat(payloads).hasSize(2);
+        }
+    }
+
+    @McpClientTest
+    void adminCanDiscoverPreviewAndUpdateH5Config(JenkinsRule jenkins, JenkinsMcpClientBuilder builder)
+            throws Exception {
+        secure(jenkins);
+        try (var client = clientAs(jenkins, builder, "admin")) {
+            var tools = client.listTools();
+            var update = TestUtils.findToolByName(tools, "updateH5Config");
+            assertThat(update).isNotNull();
+            assertThat(update.annotations().readOnlyHint()).isFalse();
+            assertThat(update.annotations().destructiveHint()).isTrue();
+            JsonNode schema = MAPPER.valueToTree(update.inputSchema());
+            assertThat(schema.path("required").toString())
+                    .contains("projectName", "patch")
+                    .doesNotContain("dryRun", "expectedRevision", "module", "changeNote");
+
+            var preview = client.callTool(new McpSchema.CallToolRequest(
+                    "updateH5Config",
+                    Map.of(
+                            "projectName",
+                            "Frontend-Demo",
+                            "module",
+                            "Web",
+                            "patch",
+                            Map.of("build_path", ".", "target_dir", "ecny-h5"))));
+            assertThat(preview.isError()).isFalse();
+            assertThat(result(preview).path("dry_run").booleanValue()).isTrue();
+            assertThat(result(preview).path("app").path("app_key").stringValue())
+                    .isEqualTo("frontend-demo:web");
+
+            var write = client.callTool(new McpSchema.CallToolRequest(
+                    "updateH5Config",
+                    Map.of(
+                            "projectName",
+                            "Frontend-Demo",
+                            "patch",
+                            Map.of("build_path", ".", "target_dir", "ecny-h5"),
+                            "expectedRevision",
+                            1,
+                            "dryRun",
+                            false,
+                            "changeNote",
+                            "fix tar")));
+            assertThat(write.isError()).isFalse();
+            assertThat(result(write).path("dry_run").booleanValue()).isFalse();
+            assertThat(result(write).path("changed").booleanValue()).isTrue();
+            assertThat(methods).containsExactly("PATCH", "PATCH");
+            assertThat(payloads).hasSize(2);
+            assertThat(payloads.get(1).path("expected_revision").intValue()).isEqualTo(1);
+            assertThat(payloads.get(1).path("change_note").stringValue()).isEqualTo("fix tar");
+            assertThat(operators).containsExactly("admin", "admin");
+
+            // Invalid patch rejected before reaching HTTP backend.
+            for (Map<String, Object> badArgs : List.of(
+                    Map.<String, Object>of("projectName", "frontend-demo", "patch", Map.of()),
+                    Map.<String, Object>of("projectName", "frontend-demo", "patch", Map.of("app_key", "other")),
+                    Map.<String, Object>of(
+                            "projectName",
+                            "frontend-demo",
+                            "patch",
+                            Map.of("target_dir", "dist"),
+                            "expectedRevision",
+                            0))) {
+                assertThat(client.callTool(new McpSchema.CallToolRequest("updateH5Config", badArgs))
+                                .isError())
+                        .as("invalid update args: %s", badArgs)
+                        .isTrue();
+            }
+            assertThat(payloads).hasSize(2);
         }
     }
 
@@ -209,11 +311,18 @@ class H5ConfigExtensionTest {
         for (String user : List.of("no-read", "")) {
             secure(jenkins, user.isEmpty());
             try (var client = clientAs(jenkins, builder, user)) {
-                for (String name : List.of("getH5Config", "createH5Config")) {
+                for (String name : List.of("getH5Config", "createH5Config", "updateH5Config")) {
                     assertThat(TestUtils.findToolByName(client.listTools(), name))
                             .isNull();
                     assertThat(client.callTool(new McpSchema.CallToolRequest(
-                                            name, Map.of("projectName", "frontend-demo", "config", CONFIG)))
+                                            name,
+                                            Map.of(
+                                                    "projectName",
+                                                    "frontend-demo",
+                                                    "config",
+                                                    CONFIG,
+                                                    "patch",
+                                                    Map.of("target_dir", "dist"))))
                                     .isError())
                             .isTrue();
                 }
@@ -239,22 +348,59 @@ class H5ConfigExtensionTest {
                         "createH5Config", Map.of("projectName", "frontend-demo", "config", CONFIG, "dryRun", false));
                 assertThat(created.isError()).isFalse();
                 assertThat(result(created).path("dry_run").booleanValue()).isFalse();
-            }
-        }
-        for (String user : List.of("no-read", "")) {
-            secure(jenkins, user.isEmpty());
-            try (var denied = new StatelessMcpTestClient(jenkins, user.isEmpty() ? null : basicAuth(user))) {
-                for (String name : List.of("getH5Config", "createH5Config")) {
-                    assertThat(TestUtils.findToolByName(denied.listTools(), name))
+                if ("admin".equals(user)) {
+                    assertThat(TestUtils.findToolByName(client.listTools(), "updateH5Config"))
+                            .isNotNull();
+                    var updated = client.callTool(
+                            "updateH5Config",
+                            Map.of(
+                                    "projectName",
+                                    "frontend-demo",
+                                    "patch",
+                                    Map.of("target_dir", "dist"),
+                                    "expectedRevision",
+                                    1,
+                                    "dryRun",
+                                    false));
+                    assertThat(updated.isError()).isFalse();
+                    assertThat(result(updated).path("dry_run").booleanValue()).isFalse();
+                } else {
+                    assertThat(TestUtils.findToolByName(client.listTools(), "updateH5Config"))
                             .isNull();
-                    assertThat(denied.callTool(name, Map.of("projectName", "frontend-demo", "config", CONFIG))
+                    assertThat(client.callTool(
+                                            "updateH5Config",
+                                            Map.of(
+                                                    "projectName",
+                                                    "frontend-demo",
+                                                    "patch",
+                                                    Map.of("target_dir", "dist")))
                                     .isError())
                             .isTrue();
                 }
             }
         }
-        assertThat(paths).hasSize(4);
-        assertThat(operators).containsExactly("admin", "reader");
+        for (String user : List.of("no-read", "")) {
+            secure(jenkins, user.isEmpty());
+            try (var denied = new StatelessMcpTestClient(jenkins, user.isEmpty() ? null : basicAuth(user))) {
+                for (String name : List.of("getH5Config", "createH5Config", "updateH5Config")) {
+                    assertThat(TestUtils.findToolByName(denied.listTools(), name))
+                            .isNull();
+                    assertThat(denied.callTool(
+                                            name,
+                                            Map.of(
+                                                    "projectName",
+                                                    "frontend-demo",
+                                                    "config",
+                                                    CONFIG,
+                                                    "patch",
+                                                    Map.of("target_dir", "dist")))
+                                    .isError())
+                            .isTrue();
+                }
+            }
+        }
+        assertThat(paths).hasSize(5);
+        assertThat(operators).containsExactly("admin", "admin", "reader");
     }
 
     @Test
@@ -272,7 +418,13 @@ class H5ConfigExtensionTest {
                 assertThatThrownBy(() -> extension.getH5Config(null, null)).isInstanceOf(AccessDeniedException.class);
                 assertThatThrownBy(() -> extension.createH5Config(null, null, null, null, null))
                         .isInstanceOf(AccessDeniedException.class);
+                assertThatThrownBy(() -> extension.updateH5Config(null, null, null, null, null, null))
+                        .isInstanceOf(AccessDeniedException.class);
             }
+        }
+        try (var ignored = ACL.as2(User.getById("reader", true).impersonate2())) {
+            assertThatThrownBy(() -> extension.updateH5Config(null, null, null, null, null, null))
+                    .isInstanceOf(AccessDeniedException.class);
         }
         for (String user : List.of("admin", "reader")) {
             try (var ignored = ACL.as2(User.getById(user, true).impersonate2())) {
@@ -282,6 +434,12 @@ class H5ConfigExtensionTest {
                 assertThatThrownBy(() -> extension.createH5Config("frontend-demo", config(), null, false, null))
                         .isInstanceOf(IllegalStateException.class)
                         .hasMessageContaining("not configured");
+                if ("admin".equals(user)) {
+                    assertThatThrownBy(() -> extension.updateH5Config(
+                                    "frontend-demo", Map.of("target_dir", "dist"), null, 1, false, null))
+                            .isInstanceOf(IllegalStateException.class)
+                            .hasMessageContaining("not configured");
+                }
             }
         }
         assertThat(paths).isEmpty();
@@ -314,6 +472,18 @@ class H5ConfigExtensionTest {
             Locale.setDefault(previous);
         }
         assertThat(extension.createH5Config("frontend-demo", config(), null, null, null))
+                .containsEntry("dry_run", true);
+        assertThatThrownBy(() -> extension.updateH5Config("frontend-demo", null, null, null, null, null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> extension.updateH5Config("frontend-demo", Map.of(), null, null, null, null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() ->
+                        extension.updateH5Config("frontend-demo", Map.of("target_dir", "dist"), null, 0, null, null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> extension.updateH5Config(
+                        "frontend-demo", Map.of("target_dir", "dist"), null, null, null, "x".repeat(513)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(extension.updateH5Config("frontend-demo", Map.of("target_dir", "dist"), null, null, null, null))
                 .containsEntry("dry_run", true);
     }
 

@@ -148,6 +148,95 @@ class H5ConfigClientTest {
     }
 
     @Test
+    void patchesCanonicalConfigWithEncodedKeyOperatorExpectedRevisionAndNullDeletion() throws Exception {
+        status = 200;
+        response = "{\"dry_run\":true,\"changed\":true,\"app\":{\"app_key\":\"frontend-demo:模块\",\"revision\":2},"
+                + "\"diff\":[{\"path\":\"build_path\",\"before\":\"ecny-h5\",\"after\":\".\"}],\"warnings\":[]}";
+        var patch = new java.util.LinkedHashMap<String, Object>();
+        patch.put("build_path", ".");
+        patch.put("target_dir", "ecny-h5");
+        var envs = new java.util.LinkedHashMap<String, Object>();
+        envs.put("uat", null);
+        patch.put("envs", envs);
+
+        assertThat(client.patch(baseUrl + "/config/", "frontend-demo:模块", patch, 1, true, "运维 admin", "修复 tar 自包含"))
+                .containsEntry("dry_run", true)
+                .containsKeys("changed", "app", "diff", "warnings");
+        var sent = requests.get(0);
+        assertThat(sent.method()).isEqualTo("PATCH");
+        assertThat(sent.uri()).isEqualTo("/config/api/v1/apps/frontend-demo%3A%E6%A8%A1%E5%9D%97?dry_run=true");
+        assertThat(sent.operator()).isEqualTo("%E8%BF%90%E7%BB%B4%20admin");
+        assertThat(sent.upgrade()).as("no unsupported h2c upgrade").isNull();
+        assertThat(sent.http2Settings()).isNull();
+        assertThat(sent.authorization()).isNull();
+        assertThat(sent.cookie()).isNull();
+        JsonNode body = MAPPER.readTree(sent.body());
+        assertThat(body.path("build_path").stringValue()).isEqualTo(".");
+        assertThat(body.path("target_dir").stringValue()).isEqualTo("ecny-h5");
+        assertThat(body.path("envs").has("uat")).isTrue();
+        assertThat(body.path("envs").path("uat").isNull()).isTrue();
+        assertThat(body.path("expected_revision").intValue()).isEqualTo(1);
+        assertThat(body.path("change_note").stringValue()).isEqualTo("修复 tar 自包含");
+        assertThat(patch).doesNotContainKeys("expected_revision", "change_note");
+
+        response = "{\"dry_run\":false,\"changed\":true,\"app\":{\"app_key\":\"frontend-demo\",\"revision\":2},"
+                + "\"diff\":[],\"warnings\":[]}";
+        assertThat(client.patch(baseUrl, "frontend-demo", Map.of("target_dir", "dist"), null, false, "admin", null))
+                .containsEntry("dry_run", false);
+        assertThat(requests.get(1).uri()).isEqualTo("/api/v1/apps/frontend-demo?dry_run=false");
+        JsonNode secondBody = MAPPER.readTree(requests.get(1).body());
+        assertThat(secondBody.has("expected_revision")).isFalse();
+        assertThat(secondBody.has("change_note")).isFalse();
+    }
+
+    @Test
+    void rejectsInvalidPatchInputsBeforeSending() {
+        assertThatThrownBy(() -> client.patch(baseUrl, "frontend-demo", null, null, true, "admin", null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> client.patch(baseUrl, "frontend-demo", Map.of(), null, true, "admin", null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() ->
+                        client.patch(baseUrl, "frontend-demo", Map.of("target_dir", "dist"), 0, true, "admin", null))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (String forbidden : List.of(
+                "app_key",
+                "job_name",
+                "module",
+                "status",
+                "revision",
+                "created_by",
+                "updated_by",
+                "created_at",
+                "updated_at",
+                "expected_revision",
+                "change_note")) {
+            assertThatThrownBy(() ->
+                            client.patch(baseUrl, "frontend-demo", Map.of(forbidden, "x"), null, true, "admin", null))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(forbidden);
+        }
+        assertThat(requests).isEmpty();
+    }
+
+    @Test
+    void reportsPatchHttpErrorsWithoutRetry() {
+        for (int code : List.of(400, 404, 409, 422, 500)) {
+            status = code;
+            response = "{\"code\":\"REVISION_CONFLICT\",\"message\":\"revision mismatch\"}";
+            assertThatThrownBy(() -> client.patch(
+                            baseUrl, "frontend-demo", Map.of("target_dir", "dist"), 1, false, "admin", null))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("HTTP " + code)
+                    .hasMessageContaining("REVISION_CONFLICT")
+                    .hasMessageContaining("query the application before retrying");
+        }
+        assertThat(requests).hasSize(5).allSatisfy(request -> {
+            assertThat(request.method()).isEqualTo("PATCH");
+            assertThat(request.uri()).isEqualTo("/api/v1/apps/frontend-demo?dry_run=false");
+        });
+    }
+
+    @Test
     void usesHttp11WithoutH2cUpgradeForGetAndCreate() throws Exception {
         assertThat(client.get(baseUrl, "frontend-demo")).containsEntry("revision", 1);
         status = 201;

@@ -92,6 +92,7 @@ public class EndPointTest {
                             "updateJobParameters",
                             "getH5Config",
                             "createH5Config",
+                            "updateH5Config",
                             "getViews",
                             "getView",
                             "createView",

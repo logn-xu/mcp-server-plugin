@@ -55,6 +55,18 @@ public final class H5ConfigClient {
     private static final int MAX_REQUEST_BYTES = 256 * 1024;
     private static final int MAX_RESPONSE_BYTES = 1024 * 1024;
     private static final TypeReference<Map<String, Object>> OBJECT_TYPE = new TypeReference<>() {};
+    private static final List<String> PATCH_FORBIDDEN_FIELDS = List.of(
+            "app_key",
+            "job_name",
+            "module",
+            "status",
+            "revision",
+            "created_by",
+            "updated_by",
+            "created_at",
+            "updated_at",
+            "expected_revision",
+            "change_note");
     private final HttpClient http;
     private final Duration timeout;
 
@@ -73,7 +85,7 @@ public final class H5ConfigClient {
     }
 
     public Map<String, Object> get(String baseUrl, String appKey) throws IOException, InterruptedException {
-        var response = send(baseUrl, "/api/v1/apps/" + encode(appKey), null, null, 200);
+        var response = send(baseUrl, "GET", "/api/v1/apps/" + encode(appKey), null, null, 200);
         checkApp(response, appKey);
         return MAPPER.convertValue(response, OBJECT_TYPE);
     }
@@ -86,7 +98,48 @@ public final class H5ConfigClient {
         if (changeNote != null) {
             payload.put("change_note", changeNote);
         }
-        var response = send(baseUrl, "/api/v1/apps?dry_run=" + dryRun, payload, operator, 201);
+        var response = send(baseUrl, "POST", "/api/v1/apps?dry_run=" + dryRun, payload, operator, 201);
+        checkWriteResult(response, appKey, dryRun);
+        return MAPPER.convertValue(response, OBJECT_TYPE);
+    }
+
+    public Map<String, Object> patch(
+            String baseUrl,
+            String appKey,
+            Map<String, Object> patch,
+            Integer expectedRevision,
+            boolean dryRun,
+            String operator,
+            String changeNote)
+            throws IOException, InterruptedException {
+        if (patch == null || patch.isEmpty()) {
+            throw new IllegalArgumentException("patch must not be empty.");
+        }
+        if (expectedRevision != null && expectedRevision < 1) {
+            throw new IllegalArgumentException("expectedRevision must be >= 1.");
+        }
+        for (String key : patch.keySet()) {
+            if (key == null || key.isBlank()) {
+                throw new IllegalArgumentException("patch keys must not be blank.");
+            }
+            if (PATCH_FORBIDDEN_FIELDS.contains(key)) {
+                throw new IllegalArgumentException("Field cannot be set inside patch: " + key);
+            }
+        }
+        ObjectNode payload = MAPPER.valueToTree(patch);
+        if (expectedRevision != null) {
+            payload.put("expected_revision", expectedRevision);
+        }
+        if (changeNote != null) {
+            payload.put("change_note", changeNote);
+        }
+        var response =
+                send(baseUrl, "PATCH", "/api/v1/apps/" + encode(appKey) + "?dry_run=" + dryRun, payload, operator, 200);
+        checkWriteResult(response, appKey, dryRun);
+        return MAPPER.convertValue(response, OBJECT_TYPE);
+    }
+
+    private static void checkWriteResult(ObjectNode response, String appKey, boolean dryRun) throws IOException {
         if (!response.path("dry_run").isBoolean()
                 || response.path("dry_run").booleanValue() != dryRun
                 || !response.path("changed").isBoolean()
@@ -95,10 +148,10 @@ public final class H5ConfigClient {
             throw invalidResponse();
         }
         checkApp(response.path("app"), appKey);
-        return MAPPER.convertValue(response, OBJECT_TYPE);
     }
 
-    private ObjectNode send(String baseUrl, String path, ObjectNode payload, String operator, int expectedStatus)
+    private ObjectNode send(
+            String baseUrl, String method, String path, ObjectNode payload, String operator, int expectedStatus)
             throws IOException, InterruptedException {
         // Uvicorn's HTTP/1.1 endpoint does not support h2c upgrade requests with a body.
         // Pin each request (including injected clients) instead of relying on the client's HTTP/2 default.
@@ -115,7 +168,7 @@ public final class H5ConfigClient {
             }
             request.header("Content-Type", "application/json")
                     .header("x-operator", encode(operator))
-                    .POST(HttpRequest.BodyPublishers.ofByteArray(body));
+                    .method(method, HttpRequest.BodyPublishers.ofByteArray(body));
         }
         HttpResponse<byte[]> response;
         var pending = http.sendAsync(request.build(), ignored -> new LimitedBodySubscriber());
@@ -133,7 +186,7 @@ public final class H5ConfigClient {
                             && "H5 API response exceeds 1 MiB.".equals(cause.getMessage())
                     ? "H5 API response exceeds 1 MiB."
                     : "H5 configuration request failed or timed out.";
-            var failure = new IOException(reason + " If creating, query the application before retrying;"
+            var failure = new IOException(reason + " If mutating, query the application before retrying;"
                     + " the server may already have committed the request.");
             // The MCP wrapper reports the deepest cause; retain diagnostics without losing the retry warning.
             failure.addSuppressed(e);
@@ -143,13 +196,13 @@ public final class H5ConfigClient {
         if (status != expectedStatus) {
             String explanation = switch (status) {
                 case 404 -> "Application or API endpoint not found";
-                case 409 -> "Application already exists or conflicts; no overwrite was attempted";
+                case 409 -> "Conflict (application already exists or revision mismatch)";
                 case 401, 403 -> "Configuration service denied access";
-                case 422 -> "Configuration validation failed";
+                case 400, 422 -> "Configuration validation failed";
                 default -> "Unexpected configuration service response";
             };
             throw new IOException("H5 API HTTP " + status + ": " + explanation + errorDetail(response.body())
-                    + ". If creating, query the application before retrying.");
+                    + ". If mutating, query the application before retrying.");
         }
         try {
             var json = MAPPER.readTree(response.body());
@@ -200,7 +253,7 @@ public final class H5ConfigClient {
 
     private static IOException invalidResponse() {
         return new IOException("H5 API returned an invalid response (JSON shape, app_key or dry_run mismatch)."
-                + " If creating, query the application before retrying.");
+                + " If mutating, query the application before retrying.");
     }
 
     private static String errorDetail(byte[] body) {

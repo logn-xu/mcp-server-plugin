@@ -114,12 +114,76 @@ public class H5ConfigExtension implements McpServerExtension {
                 changeNote);
     }
 
+    @Tool(
+            description = "Validate or partially update an existing canonical H5 build configuration (RFC 7396 JSON"
+                    + " Merge Patch). Requires an authenticated administrator (Overall/Administer)."
+                    + " dryRun defaults to true (no persistence); pass false explicitly only after approval to update."
+                    + " Only pass fields to change; set a field or env entry to null to delete it."
+                    + " Pass expectedRevision from getH5Config for optimistic locking (409 on mismatch)."
+                    + " Returns dry_run, changed, app, diff, warnings."
+                    + " After a network failure, query the application before retrying.",
+            permissions = {"hudson.model.Hudson.Administer"},
+            authenticationRequired = true,
+            structuredOutput = true,
+            annotations = @Tool.Annotations(readOnlyHint = false, destructiveHint = true, idempotentHint = false))
+    public Map<String, Object> updateH5Config(
+            @ToolParam(description = "Job base name, without folder or :module; normalized to lowercase")
+                    String projectName,
+            @ToolParam(
+                            description = "Partial canonical configuration (RFC 7396 JSON Merge Patch). Must not be"
+                                    + " empty. Set a field or env entry to null to remove it. Do not include metadata"
+                                    + " fields (app_key, revision, status, etc.) or secrets.")
+                    Map<String, Object> patch,
+            @Nullable @ToolParam(description = "Optional module name, without colon or slash", required = false)
+                    String module,
+            @Nullable
+                    @ToolParam(
+                            description = "Optional optimistic-lock revision from getH5Config; returns 409 on conflict",
+                            required = false)
+                    Integer expectedRevision,
+            @Nullable
+                    @ToolParam(
+                            description = "Defaults to true. Only explicit false persists configuration",
+                            required = false)
+                    Boolean dryRun,
+            @Nullable @ToolParam(description = "Optional change explanation, at most 512 characters", required = false)
+                    String changeNote)
+            throws IOException, InterruptedException {
+        checkAdminAccess();
+        String key = appKey(projectName, module);
+        if (patch == null || patch.isEmpty()) {
+            throw new IllegalArgumentException("patch must not be empty.");
+        }
+        if (expectedRevision != null && expectedRevision < 1) {
+            throw new IllegalArgumentException("expectedRevision must be >= 1.");
+        }
+        if (changeNote != null && changeNote.length() > 512) {
+            throw new IllegalArgumentException("changeNote must not exceed 512 characters.");
+        }
+        return client.patch(
+                SystemProperties.getString(BASE_URL_PROPERTY),
+                key,
+                patch,
+                expectedRevision,
+                !Boolean.FALSE.equals(dryRun),
+                Jenkins.getAuthentication2().getName(),
+                changeNote);
+    }
+
     private static void checkAccess() {
         var authentication = Jenkins.getAuthentication2();
         if (!ToolPermissions.isAuthenticated(authentication)) {
             throw new AccessDeniedException("H5 configuration tools require an authenticated user.");
         }
         Jenkins.get().checkPermission(Jenkins.READ);
+    }
+
+    private static void checkAdminAccess() {
+        var authentication = Jenkins.getAuthentication2();
+        if (!ToolPermissions.isAuthenticated(authentication)) {
+            throw new AccessDeniedException("H5 configuration tools require an authenticated user.");
+        }
+        Jenkins.get().checkPermission(Jenkins.ADMINISTER);
     }
 
     private static String appKey(String projectName, String module) {
